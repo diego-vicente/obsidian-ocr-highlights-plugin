@@ -1,5 +1,7 @@
 # Obsidian community plugin
 
+> **Plugin-specific context**: See [`CLAUDE.md`](CLAUDE.md) for architecture, design decisions, note format, iOS Shortcut integration, and planned work specific to this plugin. This file covers generic Obsidian plugin conventions.
+
 ## Project overview
 
 - Target: Obsidian Community Plugin (TypeScript → bundled JavaScript).

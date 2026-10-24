@@ -1,7 +1,7 @@
 {
-	"name": "obsidian-sample-plugin",
-	"version": "1.0.0",
-	"description": "This is a sample plugin for Obsidian (https://obsidian.md)",
+	"name": "obsidian-ocr-highlights-plugin",
+	"version": "0.1.0",
+	"description": "Take photos of physical books, OCR the text, and save highlights to your vault.",
 	"main": "main.js",
 	"type": "module",
 	"scripts": {

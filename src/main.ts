@@ -1,99 +1,207 @@
-import {App, Editor, MarkdownView, Modal, Notice, Plugin} from 'obsidian';
-import {DEFAULT_SETTINGS, MyPluginSettings, SampleSettingTab} from "./settings";
+import { Notice, Platform, Plugin } from "obsidian";
+import {
+	DEFAULT_SETTINGS,
+	OCRHighlightsSettings,
+	OCRHighlightsSettingTab,
+} from "./settings";
+import { triggerShortcut, readClipboard } from "./shortcut";
+import { AddBookModal } from "./ui/add-book-modal";
+import { BookPickerModal, findPluginBooks } from "./ui/book-picker-modal";
+import { ConfirmHighlightModal } from "./ui/confirm-highlight-modal";
+import { AddChapterModal } from "./ui/add-chapter-modal";
+import { createBookNote, appendHighlight, appendChapter } from "./writer";
+import type { BookEntry } from "./ui/book-picker-modal";
 
-// Remember to rename these classes and interfaces!
+const PROTOCOL_ACTION = "ocr-highlights-result";
 
-export default class MyPlugin extends Plugin {
-	settings: MyPluginSettings;
+export default class OCRHighlightsPlugin extends Plugin {
+	settings: OCRHighlightsSettings;
 
-	async onload() {
+	async onload(): Promise<void> {
 		await this.loadSettings();
 
-		// This creates an icon in the left ribbon.
-		this.addRibbonIcon('dice', 'Sample', (evt: MouseEvent) => {
-			// Called when the user clicks the icon.
-			new Notice('This is a notice!');
-		});
+		this.addSettingTab(new OCRHighlightsSettingTab(this.app, this));
 
-		// This adds a status bar item to the bottom of the app. Does not work on mobile apps.
-		const statusBarItemEl = this.addStatusBarItem();
-		statusBarItemEl.setText('Status bar text');
-
-		// This adds a simple command that can be triggered anywhere
 		this.addCommand({
-			id: 'open-modal-simple',
-			name: 'Open modal (simple)',
-			callback: () => {
-				new SampleModal(this.app).open();
-			}
+			id: "add-book",
+			name: "Add physical book",
+			callback: () => this.addBook(),
 		});
-		// This adds an editor command that can perform some operation on the current editor instance
+
 		this.addCommand({
-			id: 'replace-selected',
-			name: 'Replace selected content',
-			editorCallback: (editor: Editor, view: MarkdownView) => {
-				editor.replaceSelection('Sample editor command');
-			}
+			id: "add-chapter",
+			name: "Add chapter to book",
+			callback: () => this.addChapter(),
 		});
-		// This adds a complex command that can check whether the current state of the app allows execution of the command
+
 		this.addCommand({
-			id: 'open-modal-complex',
-			name: 'Open modal (complex)',
-			checkCallback: (checking: boolean) => {
-				// Conditions to check
-				const markdownView = this.app.workspace.getActiveViewOfType(MarkdownView);
-				if (markdownView) {
-					// If checking is true, we're simply "checking" if the command can be run.
-					// If checking is false, then we want to actually perform the operation.
-					if (!checking) {
-						new SampleModal(this.app).open();
-					}
+			id: "capture-highlight",
+			name: "Capture highlight from photo",
+			callback: () => this.startCaptureFlow(),
+		});
 
-					// This command will only show up in Command Palette when the check function returns true
-					return true;
-				}
-				return false;
+		this.addCommand({
+			id: "paste-highlight",
+			name: "Paste highlight from clipboard",
+			callback: () => this.pickBookThenPaste(),
+		});
+
+		this.registerObsidianProtocolHandler(
+			PROTOCOL_ACTION,
+			async () => {
+				await this.pickBookThenPaste();
 			}
-		});
-
-		// This adds a settings tab so the user can configure various aspects of the plugin
-		this.addSettingTab(new SampleSettingTab(this.app, this));
-
-		// If the plugin hooks up any global DOM events (on parts of the app that doesn't belong to this plugin)
-		// Using this function will automatically remove the event listener when this plugin is disabled.
-		this.registerDomEvent(document, 'click', (evt: MouseEvent) => {
-			new Notice("Click");
-		});
-
-		// When registering intervals, this function will automatically clear the interval when the plugin is disabled.
-		this.registerInterval(window.setInterval(() => console.log('setInterval'), 5 * 60 * 1000));
-
+		);
 	}
 
-	onunload() {
+	async loadSettings(): Promise<void> {
+		this.settings = Object.assign(
+			{},
+			DEFAULT_SETTINGS,
+			(await this.loadData()) as Partial<OCRHighlightsSettings>
+		);
 	}
 
-	async loadSettings() {
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData() as Partial<MyPluginSettings>);
-	}
-
-	async saveSettings() {
+	async saveSettings(): Promise<void> {
 		await this.saveData(this.settings);
+	}
+
+	private addBook(): void {
+		new AddBookModal(this.app, async (result) => {
+			const file = await createBookNote(
+				this.app,
+				this.settings,
+				result
+			);
+			new Notice(`Book added: ${file.path}`);
+		}).open();
+	}
+
+	private addChapter(): void {
+		const books = this.getPluginBooks();
+		if (!books) return;
+
+		const onBook = (book: BookEntry) => {
+			new AddChapterModal(this.app, book, async (chapterName) => {
+				await appendChapter(this.app, book.file, chapterName);
+				new Notice(`Chapter "${chapterName}" added to ${book.title}`);
+			}).open();
+		};
+
+		const activeBook = this.findActiveBook(books);
+		if (activeBook) {
+			onBook(activeBook);
+		} else {
+			new BookPickerModal(this.app, books, onBook).open();
+		}
+	}
+
+	private pendingBook: BookEntry | null = null;
+
+	private startCaptureFlow(): void {
+		if (!Platform.isMobileApp) {
+			new Notice(
+				"This command triggers an iOS Shortcut. " +
+				"Use \"Paste highlight from clipboard\" on desktop."
+			);
+			return;
+		}
+
+		const books = this.getPluginBooks();
+		if (!books) return;
+
+		const onBook = (book: BookEntry) => {
+			this.pendingBook = book;
+			triggerShortcut(this.settings.shortcutName);
+		};
+
+		const activeBook = this.findActiveBook(books);
+		if (activeBook) {
+			onBook(activeBook);
+		} else {
+			new BookPickerModal(this.app, books, onBook).open();
+		}
+	}
+
+	private async pickBookThenPaste(): Promise<void> {
+		let text: string;
+		try {
+			text = await readClipboard();
+		} catch {
+			new Notice("Could not read clipboard. Check permissions.");
+			return;
+		}
+
+		if (!text || !text.trim()) {
+			new Notice("Clipboard is empty. Run the OCR shortcut first.");
+			return;
+		}
+
+		const capturedText = text.trim();
+
+		if (this.pendingBook) {
+			this.confirmHighlight(this.pendingBook, capturedText);
+			this.pendingBook = null;
+			return;
+		}
+
+		const books = this.getPluginBooks();
+		if (!books) return;
+
+		const activeBook = this.findActiveBook(books);
+		if (activeBook) {
+			this.confirmHighlight(activeBook, capturedText);
+			return;
+		}
+
+		new BookPickerModal(this.app, books, (book) => {
+			this.confirmHighlight(book, capturedText);
+		}).open();
+	}
+
+	private confirmHighlight(book: BookEntry, capturedText: string): void {
+		new ConfirmHighlightModal(
+			this.app,
+			book,
+			capturedText,
+			async (page: string) => {
+				const now = new Date();
+				await appendHighlight(this.app, book.file, {
+					text: capturedText,
+					page,
+					datetime: formatDatetime(now),
+				});
+				new Notice(`Highlight saved to ${book.title} (p. ${page})`);
+			}
+		).open();
+	}
+
+	private findActiveBook(books: BookEntry[]): BookEntry | null {
+		const activeFile = this.app.workspace.getActiveFile();
+		if (!activeFile) return null;
+		return books.find((b) => b.file.path === activeFile.path) ?? null;
+	}
+
+	private getPluginBooks(): BookEntry[] | null {
+		const books = findPluginBooks(
+			this.app,
+			this.settings.outputFolder,
+			this.settings.source
+		);
+
+		if (books.length === 0) {
+			new Notice("No books found. Add a book first.");
+			return null;
+		}
+
+		return books;
 	}
 }
 
-class SampleModal extends Modal {
-	constructor(app: App) {
-		super(app);
-	}
-
-	onOpen() {
-		let {contentEl} = this;
-		contentEl.setText('Woah!');
-	}
-
-	onClose() {
-		const {contentEl} = this;
-		contentEl.empty();
-	}
+function formatDatetime(date: Date): string {
+	const pad = (n: number) => String(n).padStart(2, "0");
+	return (
+		`${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+		`${pad(date.getHours())}:${pad(date.getMinutes())}`
+	);
 }
